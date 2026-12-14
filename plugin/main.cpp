@@ -25,6 +25,7 @@
 #include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/state/MonitorQuery.hpp>
 #include <hyprland/src/config/ConfigValue.hpp>
+#include <hyprland/src/config/shared/actions/ConfigActions.hpp>
 #include <hyprland/src/config/shared/complex/ComplexDataTypes.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 
@@ -409,6 +410,42 @@ class CMullionManager {
         sendRawLine(payload);
     }
 
+    // Cleanly un-maximize, float, and transfer a window (including its layout
+    // target and monitor ownership) onto `mon`'s active workspace.
+    SP<Layout::ITarget> prepareWindowOnMonitor(const PHLWINDOW& win, const PHLMONITOR& mon) const {
+        if (!win || !mon)
+            return nullptr;
+
+        if (Fullscreen::controller()
+            && (Fullscreen::controller()->isFullscreen(win, Fullscreen::FSMODE_MAXIMIZED)
+                || Fullscreen::controller()->isFullscreen(win, Fullscreen::FSMODE_FULLSCREEN))) {
+            Fullscreen::controller()->setFullscreenMode(win, Fullscreen::FSMODE_NONE, Fullscreen::FSMODE_NONE);
+        }
+
+        if (!win->isFloating())
+            Config::Actions::floatWindow(Config::Actions::TOGGLE_ACTION_ENABLE, win);
+
+        if (mon->m_activeWorkspace && (win->m_workspace != mon->m_activeWorkspace || win->m_monitor.lock() != mon)) {
+            Config::Actions::moveToWorkspace(mon->m_activeWorkspace, /*silent=*/true, win);
+        }
+
+        auto target = win->layoutTarget();
+        if (!target)
+            return nullptr;
+
+        if (!target->floating())
+            g_layoutManager->changeFloatingMode(target);
+        if (!target->floating())
+            return nullptr;
+
+        if (win->m_monitor.lock() != mon) {
+            win->m_monitor = mon;
+            win->updateSurfaceScaleTransformDetails(true);
+        }
+
+        return target;
+    }
+
     // Handle `PLACE <addr> <mon> <gx> <gy> <gw> <gh>` sent back by mullion-overlay.
     void handlePlaceCommand(const std::string& line) {
         std::istringstream iss(line);
@@ -444,21 +481,13 @@ class CMullionManager {
         if (!mon)
             return;
 
-        if (mon->m_activeWorkspace && win->m_workspace != mon->m_activeWorkspace)
-            win->moveToWorkspace(mon->m_activeWorkspace);
-
-        auto target = win->layoutTarget();
-        if (!target)
-            return;
-
-        if (!target->floating())
-            g_layoutManager->changeFloatingMode(target);
-        if (!target->floating())
-            return;
-
         auto& saved = m_savedGeoms[win.get()];
         if (!saved.snapped)
             saved.originalBox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+
+        auto target = prepareWindowOnMonitor(win, mon);
+        if (!target)
+            return;
 
         applySnapToTarget(win, target, mullion::Rect{gx, gy, gw, gh});
         saved.snapped = true;
@@ -658,21 +687,16 @@ class CMullionManager {
                 return;
 
             if (selOpt) {
-                // Cross-monitor drop: move window to the destination monitor's active workspace.
-                if (mon->m_activeWorkspace && win->m_workspace != mon->m_activeWorkspace)
-                    win->moveToWorkspace(mon->m_activeWorkspace);
-
-                if (!target->floating())
-                    g_layoutManager->changeFloatingMode(target);
-                if (!target->floating())
-                    return;
-
                 auto& saved = m_savedGeoms[win.get()];
                 if (!wasSnapped && !saved.snapped)
                     saved.originalBox = startBox;
 
+                auto placedTarget = prepareWindowOnMonitor(win, mon);
+                if (!placedTarget)
+                    return;
+
                 const mullion::Rect slotR = computeSlotRect(mon, selOpt->slot);
-                applySnapToTarget(win, target, slotR);
+                applySnapToTarget(win, placedTarget, slotR);
                 saved.snapped = true;
 
                 if (selOpt->layoutIdx >= 0)
