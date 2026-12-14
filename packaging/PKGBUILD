@@ -1,0 +1,30 @@
+# Maintainer: John Lane <johnjlanejr@gmail.com>
+pkgname=mullion
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Windows 11-style window snapping, Snap Layouts bar, and live-thumbnail Snap Assist for Hyprland"
+arch=('x86_64' 'aarch64')
+url="https://github.com/GetQualified/mullion"
+license=('MIT')
+depends=('hyprland' 'gtk4' 'gtk4-layer-shell' 'wayland' 'cairo' 'pango')
+makedepends=('cmake' 'pkgconf' 'wayland-protocols')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cmake -B "$srcdir/build" -S "$srcdir/$pkgname-$pkgver" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build "$srcdir/build" -j
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+  install -Dm644 "$srcdir/$pkgname-$pkgver/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  install -dm755 "$pkgdir/usr/lib/systemd/user"
+  sed 's|%h/.local/bin/mullion-overlay|/usr/bin/mullion-overlay|' \
+    "$srcdir/$pkgname-$pkgver/packaging/mullion-overlay.service" \
+    > "$pkgdir/usr/lib/systemd/user/mullion-overlay.service"
+}

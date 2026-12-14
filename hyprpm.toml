@@ -1,0 +1,13 @@
+[repository]
+name = "mullion"
+authors = ["John Lane"]
+commit_pins = []
+
+[mullion]
+description = "Windows 11-style window snapping, Snap Layouts bar, and live-thumbnail Snap Assist for Hyprland"
+authors = ["John Lane"]
+output = "build/mullion.so"
+build = [
+  "cmake -B build -DBUILD_PLUGIN=ON -DBUILD_OVERLAY=OFF -DCMAKE_BUILD_TYPE=Release",
+  "cmake --build build --target mullion -j",
+]
