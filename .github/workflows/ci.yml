@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git cmake pkgconf \
+            gtk4 gtk4-layer-shell wayland wayland-protocols cairo pango \
+            hyprland pixman libdrm
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure and build Mullion (plugin + overlay)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ls -lh build/mullion.so build/mullion-overlay

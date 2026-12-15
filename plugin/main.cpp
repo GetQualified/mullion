@@ -423,10 +423,10 @@ class CMullionManager {
         }
 
         if (!win->isFloating())
-            Config::Actions::floatWindow(Config::Actions::TOGGLE_ACTION_ENABLE, win);
+            (void)Config::Actions::floatWindow(Config::Actions::TOGGLE_ACTION_ENABLE, win);
 
         if (mon->m_activeWorkspace && (win->m_workspace != mon->m_activeWorkspace || win->m_monitor.lock() != mon)) {
-            Config::Actions::moveToWorkspace(mon->m_activeWorkspace, /*silent=*/true, win);
+            (void)Config::Actions::moveToWorkspace(mon->m_activeWorkspace, /*silent=*/true, win);
         }
 
         auto target = win->layoutTarget();
