@@ -426,6 +426,7 @@ struct AssistCandidate {
 };
 
 struct OverlayApp;
+void syncMonitors(OverlayApp* app);
 
 struct MonitorOverlay {
     OverlayApp*  app       = nullptr;
@@ -437,6 +438,13 @@ struct MonitorOverlay {
     bool         interactive = false;
     bool         mapped      = false;
 
+    ~MonitorOverlay() {
+        if (monitor) {
+            g_object_unref(monitor);
+            monitor = nullptr;
+        }
+    }
+
     // Animated render values (per-monitor so fade-outs finish cleanly)
     double prevOpacity = 0.0;
     double prevX = 0, prevY = 0, prevW = 0, prevH = 0;
@@ -444,6 +452,10 @@ struct MonitorOverlay {
 
     double barOpacity  = 0.0;
     double barSlide    = 0.0; // 0 = hidden above top edge, 1 = resting at barY
+
+    double wsDropOpacity = 0.0;
+    double wsDropX = 0, wsDropY = 0, wsDropW = 0, wsDropH = 0;
+    std::string wsDropLabel;
 
     double assistOpacity = 0.0;
     double assistX = 0, assistY = 0, assistW = 0, assistH = 0;
@@ -477,6 +489,10 @@ struct OverlayApp {
     int    hoveredLayout = -1;
     int    hoveredSlot   = -1;
 
+    bool        wsDropVisible = false;
+    double      wsDropX = 0, wsDropY = 0, wsDropW = 0, wsDropH = 0;
+    std::string wsDropLabel;
+
     bool                         assistVisible    = false;
     int                          assistTotalPanes = 0;
     uint64_t                     assistGeneration = 0;
@@ -485,6 +501,7 @@ struct OverlayApp {
 
     // Per-monitor overlay windows keyed by connector name
     std::map<std::string, std::unique_ptr<MonitorOverlay>> overlays;
+    bool                                                   syncingMonitors = false;
 
     // UNIX socket server state
     int         listenFd       = -1;
@@ -596,9 +613,10 @@ struct OverlayApp {
                 return;
             }
 
-            activeMonitor = mon;
+            activeMonitor  = mon;
             previewVisible = false;
             barVisible     = false;
+            wsDropVisible  = false;
 
             assistPanes.clear();
             for (const auto& p : panesArr) {
@@ -684,6 +702,16 @@ struct OverlayApp {
                 hoveredSlot   = -1;
             }
 
+            const auto& wsDrop = msg.get("wsDrop");
+            wsDropVisible      = wsDrop.get("visible").asBool(false);
+            if (wsDropVisible) {
+                wsDropX     = wsDrop.get("x").asDouble();
+                wsDropY     = wsDrop.get("y").asDouble();
+                wsDropW     = std::max(0.0, wsDrop.get("w").asDouble());
+                wsDropH     = std::max(0.0, wsDrop.get("h").asDouble());
+                wsDropLabel = wsDrop.get("label").asString();
+            }
+
             syncAllWindows();
         }
     }
@@ -707,15 +735,24 @@ struct OverlayApp {
     }
 
     void syncAllWindows() {
+        if (!activeMonitor.empty()) {
+            auto it = overlays.find(activeMonitor);
+            if (it == overlays.end() || !it->second->monitor || !gdk_monitor_is_valid(it->second->monitor)) {
+                syncMonitors(this);
+            }
+        }
+
         for (auto& [conn, ovPtr] : overlays) {
             auto&      ov          = *ovPtr;
             const bool isTarget    = !activeMonitor.empty() && conn == activeMonitor;
             const bool wantPreview = isTarget && previewVisible;
             const bool wantBar     = isTarget && barVisible;
+            const bool wantWsDrop  = isTarget && wsDropVisible;
             const bool wantAssist  = isTarget && assistVisible && !assistPanes.empty();
-            const bool needVisible = wantPreview || wantBar || wantAssist
+            const bool needVisible = wantPreview || wantBar || wantWsDrop || wantAssist
                                      || ov.prevOpacity > 0.01
                                      || ov.barOpacity > 0.01
+                                     || ov.wsDropOpacity > 0.01
                                      || ov.assistOpacity > 0.01;
 
             if (needVisible && !gtk_widget_get_visible(ov.window)) {
@@ -860,6 +897,42 @@ void onDrawOverlay(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int height,
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2b. Workspace pill drop-target highlight & badge
+    // ------------------------------------------------------------------------
+    if (ov->wsDropOpacity > 0.01 && ov->wsDropW > 4.0 && ov->wsDropH > 4.0) {
+        const double a = ov->wsDropOpacity;
+        roundedRectPath(cr, ov->wsDropX + 1.0, ov->wsDropY + 1.0,
+                        std::max(2.0, ov->wsDropW - 2.0), std::max(2.0, ov->wsDropH - 2.0), 6.0);
+        cairo_set_source_rgba(cr, th.accent.r, th.accent.g, th.accent.b, 0.30 * a);
+        cairo_fill_preserve(cr);
+        cairo_set_line_width(cr, 2.0);
+        cairo_set_source_rgba(cr, th.accent.r, th.accent.g, th.accent.b, 0.96 * a);
+        cairo_stroke(cr);
+
+        const std::string tip = ov->wsDropLabel.empty()
+                                    ? "Move & Maximize"
+                                    : std::format("Workspace {} · Maximize", ov->wsDropLabel);
+        const double pillW = std::clamp(24.0 + static_cast<double>(tip.size()) * 6.8, 120.0, 240.0);
+        const double pillH = 26.0;
+        const double pillX = std::clamp(ov->wsDropX + ov->wsDropW * 0.5 - pillW * 0.5,
+                                        8.0, std::max(8.0, static_cast<double>(width) - pillW - 8.0));
+        const double pillY = ov->wsDropY + ov->wsDropH + 8.0;
+
+        roundedRectPath(cr, pillX + 1.0, pillY + 3.0, pillW, pillH, 7.0);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.30 * a);
+        cairo_fill(cr);
+
+        roundedRectPath(cr, pillX, pillY, pillW, pillH, 7.0);
+        cairo_set_source_rgba(cr, th.bg.r, th.bg.g, th.bg.b, 0.94 * a);
+        cairo_fill_preserve(cr);
+        cairo_set_line_width(cr, 1.5);
+        cairo_set_source_rgba(cr, th.accent.r, th.accent.g, th.accent.b, 0.85 * a);
+        cairo_stroke(cr);
+
+        drawText(cr, tip, pillX + 10.0, pillY + 6.0, pillW - 20.0, 11.5, true, th.fg, 0.96 * a);
     }
 
     // ------------------------------------------------------------------------
@@ -1034,10 +1107,12 @@ gboolean onAnimationTick(GtkWidget* /*widget*/, GdkFrameClock* /*clock*/, gpoint
     const bool isTarget    = !app->activeMonitor.empty() && ov->connector == app->activeMonitor;
     const bool wantPreview = isTarget && app->previewVisible;
     const bool wantBar     = isTarget && app->barVisible;
+    const bool wantWsDrop  = isTarget && app->wsDropVisible;
     const bool wantAssist  = isTarget && app->assistVisible && !app->assistPanes.empty();
 
     const double prevTarget   = wantPreview ? 1.0 : 0.0;
     const double barTarget    = wantBar ? 1.0 : 0.0;
+    const double wsDropTarget = wantWsDrop ? 1.0 : 0.0;
     const double assistTarget = wantAssist ? 1.0 : 0.0;
 
     bool changed = false;
@@ -1076,6 +1151,20 @@ gboolean onAnimationTick(GtkWidget* /*widget*/, GdkFrameClock* /*clock*/, gpoint
     step(ov->barOpacity, barTarget, 0.32);
     step(ov->barSlide, barTarget, 0.30);
 
+    step(ov->wsDropOpacity, wsDropTarget, 0.38);
+    if (wantWsDrop) {
+        if (ov->wsDropX != app->wsDropX || ov->wsDropY != app->wsDropY
+            || ov->wsDropW != app->wsDropW || ov->wsDropH != app->wsDropH
+            || ov->wsDropLabel != app->wsDropLabel) {
+            ov->wsDropX     = app->wsDropX;
+            ov->wsDropY     = app->wsDropY;
+            ov->wsDropW     = app->wsDropW;
+            ov->wsDropH     = app->wsDropH;
+            ov->wsDropLabel = app->wsDropLabel;
+            changed         = true;
+        }
+    }
+
     step(ov->assistOpacity, assistTarget, 0.32);
     if (wantAssist) {
         const auto& pane = app->assistPanes.front();
@@ -1100,9 +1189,10 @@ gboolean onAnimationTick(GtkWidget* /*widget*/, GdkFrameClock* /*clock*/, gpoint
         gtk_widget_queue_draw(ov->drawArea);
 
     // Hide layer surface completely once all fade-outs finish so idle cost is zero.
-    const bool idle = !wantPreview && !wantBar && !wantAssist
+    const bool idle = !wantPreview && !wantBar && !wantWsDrop && !wantAssist
                       && ov->prevOpacity <= 0.005
                       && ov->barOpacity <= 0.005
+                      && ov->wsDropOpacity <= 0.005
                       && ov->assistOpacity <= 0.005;
     if (idle && gtk_widget_get_visible(ov->window))
         gtk_widget_set_visible(ov->window, FALSE);
@@ -1120,7 +1210,7 @@ std::unique_ptr<MonitorOverlay> createMonitorOverlay(OverlayApp* app, GdkMonitor
 
     auto ov       = std::make_unique<MonitorOverlay>();
     ov->app       = app;
-    ov->monitor   = mon;
+    ov->monitor   = GDK_MONITOR(g_object_ref(mon));
     ov->connector = conn;
 
     GtkWidget* win = gtk_application_window_new(app->gtkApp);
@@ -1144,7 +1234,12 @@ std::unique_ptr<MonitorOverlay> createMonitorOverlay(OverlayApp* app, GdkMonitor
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), onDrawOverlay, ov.get(), nullptr);
     gtk_window_set_child(GTK_WINDOW(win), area);
 
-    // Apply click-through mask once mapped.
+    // Apply click-through mask on realize (before first Wayland commit) and on
+    // map so newly shown preview surfaces never briefly intercept pointer drags.
+    g_signal_connect(win, "realize", G_CALLBACK(+[](GtkWidget* /*w*/, gpointer data) {
+        auto* o = static_cast<MonitorOverlay*>(data);
+        o->app->updateWindowInputMode(*o, o->interactive);
+    }), ov.get());
     g_signal_connect(win, "map", G_CALLBACK(+[](GtkWidget* /*w*/, gpointer data) {
         auto* o = static_cast<MonitorOverlay*>(data);
         o->mapped = true;
@@ -1223,43 +1318,103 @@ std::unique_ptr<MonitorOverlay> createMonitorOverlay(OverlayApp* app, GdkMonitor
     return ov;
 }
 
+constexpr const char* kMonitorHookedKey = "mullion-monitor-hooked";
+
+void destroyMonitorOverlay(MonitorOverlay& ov) {
+    if (ov.tickId && ov.drawArea) {
+        gtk_widget_remove_tick_callback(ov.drawArea, ov.tickId);
+        ov.tickId = 0;
+    }
+    if (ov.window) {
+        gtk_window_destroy(GTK_WINDOW(ov.window));
+        ov.window   = nullptr;
+        ov.drawArea = nullptr;
+    }
+    if (ov.monitor) {
+        g_object_unref(ov.monitor);
+        ov.monitor = nullptr;
+    }
+}
+
+void onMonitorConnectorNotify(GdkMonitor* /*mon*/, GParamSpec* /*pspec*/, gpointer userData) {
+    syncMonitors(static_cast<OverlayApp*>(userData));
+}
+
+void onMonitorInvalidated(GdkMonitor* mon, gpointer userData) {
+    g_signal_handlers_disconnect_by_data(mon, userData);
+    g_object_set_data(G_OBJECT(mon), kMonitorHookedKey, nullptr);
+    syncMonitors(static_cast<OverlayApp*>(userData));
+}
+
+void watchMonitor(OverlayApp* app, GdkMonitor* mon) {
+    if (!mon || g_object_get_data(G_OBJECT(mon), kMonitorHookedKey))
+        return;
+    g_object_set_data(G_OBJECT(mon), kMonitorHookedKey, GINT_TO_POINTER(1));
+    g_signal_connect(mon, "notify::connector", G_CALLBACK(onMonitorConnectorNotify), app);
+    g_signal_connect(mon, "invalidate", G_CALLBACK(onMonitorInvalidated), app);
+}
+
+void onMonitorsChanged(GListModel* /*list*/, guint /*pos*/, guint /*removed*/, guint /*added*/, gpointer userData) {
+    syncMonitors(static_cast<OverlayApp*>(userData));
+}
+
 void syncMonitors(OverlayApp* app) {
-    GdkDisplay* display  = gdk_display_get_default();
+    if (!app || app->syncingMonitors) return;
+    GdkDisplay* display = gdk_display_get_default();
     if (!display) return;
     GListModel* monitors = gdk_display_get_monitors(display);
     if (!monitors) return;
+
+    app->syncingMonitors = true;
 
     std::map<std::string, GdkMonitor*> present;
     const guint n = g_list_model_get_n_items(monitors);
     for (guint i = 0; i < n; ++i) {
         GdkMonitor* m = GDK_MONITOR(g_list_model_get_item(monitors, i));
         if (!m) continue;
-        const char* conn = gdk_monitor_get_connector(m);
-        if (conn && *conn)
-            present[conn] = m;
+        if (gdk_monitor_is_valid(m)) {
+            watchMonitor(app, m);
+            const char* conn = gdk_monitor_get_connector(m);
+            if (conn && *conn)
+                present[conn] = m;
+        }
         g_object_unref(m);
     }
 
-    // Remove disconnected monitors.
+    // Remove disconnected monitors and recreate any whose GdkMonitor* was replaced.
+    bool activeDisconnected = false;
     for (auto it = app->overlays.begin(); it != app->overlays.end();) {
-        if (present.find(it->first) == present.end()) {
-            if (it->second->tickId && it->second->drawArea)
-                gtk_widget_remove_tick_callback(it->second->drawArea, it->second->tickId);
-            if (it->second->window)
-                gtk_window_destroy(GTK_WINDOW(it->second->window));
+        auto       pit      = present.find(it->first);
+        const bool gone     = (pit == present.end());
+        const bool replaced = !gone && (it->second->monitor != pit->second || !gdk_monitor_is_valid(it->second->monitor));
+        if (gone || replaced) {
+            std::fprintf(stderr, "mullion-overlay: %s monitor %s\n",
+                         gone ? "removed" : "recreating", it->first.c_str());
+            std::fflush(stderr);
+            if (gone && it->first == app->activeMonitor)
+                activeDisconnected = true;
+            destroyMonitorOverlay(*it->second);
             it = app->overlays.erase(it);
         } else {
             ++it;
         }
     }
 
-    // Add newly connected monitors.
+    // Add newly connected (or recreated) monitors.
     for (const auto& [conn, mon] : present) {
         if (app->overlays.find(conn) == app->overlays.end()) {
-            if (auto ov = createMonitorOverlay(app, mon))
+            if (auto ov = createMonitorOverlay(app, mon)) {
+                std::fprintf(stderr, "mullion-overlay: added monitor %s\n", conn.c_str());
+                std::fflush(stderr);
                 app->overlays[conn] = std::move(ov);
+            }
         }
     }
+
+    app->syncingMonitors = false;
+
+    if (activeDisconnected && app->assistVisible)
+        app->dismissAssist();
 }
 
 // ============================================================================
@@ -1401,7 +1556,7 @@ void onActivate(GtkApplication* gtkApp, gpointer userData) {
 
     if (GdkDisplay* display = gdk_display_get_default()) {
         if (GListModel* monitors = gdk_display_get_monitors(display)) {
-            g_signal_connect_swapped(monitors, "items-changed", G_CALLBACK(syncMonitors), app);
+            g_signal_connect(monitors, "items-changed", G_CALLBACK(onMonitorsChanged), app);
         }
     }
 

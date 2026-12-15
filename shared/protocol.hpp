@@ -21,6 +21,14 @@ inline std::string socketPath() {
     return std::format("{}/hypr/{}/mullion.sock", runtimeDir, hyprSig);
 }
 
+inline std::string workspaceZonesDir() {
+    const char* runtimeDir = std::getenv("XDG_RUNTIME_DIR");
+    const char* hyprSig    = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!runtimeDir || !*runtimeDir || !hyprSig || !*hyprSig)
+        return {};
+    return std::format("{}/hypr/{}/mullion-ws", runtimeDir, hyprSig);
+}
+
 inline std::string jsonEscape(const std::string& input) {
     std::string out;
     out.reserve(input.size() + 8);

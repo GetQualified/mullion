@@ -40,15 +40,19 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -66,6 +70,12 @@ struct SavedGeom {
     bool snapped = false;
 };
 
+struct WorkspaceDropZone {
+    int           wsId = 0;
+    std::string   label;
+    mullion::Rect rect; // monitor-local logical pixels
+};
+
 struct OverlayState {
     std::string monitor;
     bool        previewVisible = false;
@@ -74,6 +84,9 @@ struct OverlayState {
     int         barX = 0, barY = 0, barW = 0, barH = 0;
     int         hoveredLayout = -1;
     int         hoveredSlot   = -1;
+    bool        wsDropVisible = false;
+    int         wsDropX = 0, wsDropY = 0, wsDropW = 0, wsDropH = 0;
+    std::string wsDropLabel;
 
     bool operator==(const OverlayState&) const = default;
 };
@@ -92,6 +105,12 @@ std::string normalizeHex(std::string s) {
     for (char& c : s)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+bool isInternalMonitorName(const std::string& name) {
+    return name.rfind("eDP", 0) == 0
+        || name.rfind("LVDS", 0) == 0
+        || name.rfind("DSI", 0) == 0;
 }
 
 std::optional<SelectedTarget> namedZoneTarget(const std::string& arg) {
@@ -124,10 +143,20 @@ class CMullionManager {
                     m_savedGeoms.erase(w.get());
                 pruneExpiredWindows();
             });
+            m_monitorPreAddedListener = Event::bus()->m_events.monitor.preAdded.listen([this](PHLMONITOR mon) {
+                onMonitorPreAdded(mon);
+            });
+            m_monitorAddedListener = Event::bus()->m_events.monitor.added.listen([this](PHLMONITOR mon) {
+                onMonitorAdded(mon);
+            });
+            m_monitorRemovedListener = Event::bus()->m_events.monitor.removed.listen([this](PHLMONITOR mon) {
+                onMonitorRemoved(mon);
+            });
         }
     }
 
     ~CMullionManager() {
+        cancelTimers();
         m_pendingAction.reset();
         sendOverlay(OverlayState{});
         sendRawLine("{\"type\":\"assist_clear\"}\n");
@@ -229,29 +258,188 @@ class CMullionManager {
         return mullion::computeSlotRect(work, slot, gTop, gRight, gBottom, gLeft, gIn);
     }
 
-    // Edge & corner zone hit-testing (respects multi-monitor boundaries).
-    std::optional<SelectedTarget> detectEdgeCornerTarget(const PHLMONITOR& mon, const Vector2D& cursor) const {
+    // Refresh bar-published workspace pill drop zones (TSV per monitor).
+    void refreshWorkspaceZones() {
+        m_wsZones.clear();
+        const std::string dir = mullion::workspaceZonesDir();
+        if (dir.empty())
+            return;
+
+        std::error_code ec;
+        if (!std::filesystem::is_directory(dir, ec))
+            return;
+
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec) || entry.path().extension() != ".tsv")
+                continue;
+            const std::string monName = entry.path().stem().string();
+            if (monName.empty())
+                continue;
+
+            std::ifstream f(entry.path());
+            if (!f.is_open())
+                continue;
+
+            std::vector<WorkspaceDropZone> zones;
+            std::string                    line;
+            while (std::getline(f, line)) {
+                if (line.empty())
+                    continue;
+                std::istringstream iss(line);
+                WorkspaceDropZone  z;
+                std::string        wsStr, xStr, yStr, wStr, hStr;
+                if (!std::getline(iss, wsStr, '\t')
+                    || !std::getline(iss, z.label, '\t')
+                    || !std::getline(iss, xStr, '\t')
+                    || !std::getline(iss, yStr, '\t')
+                    || !std::getline(iss, wStr, '\t')
+                    || !std::getline(iss, hStr, '\t'))
+                    continue;
+                try {
+                    z.wsId   = std::stoi(wsStr);
+                    z.rect.x = std::stod(xStr);
+                    z.rect.y = std::stod(yStr);
+                    z.rect.w = std::stod(wStr);
+                    z.rect.h = std::stod(hStr);
+                } catch (...) {
+                    continue;
+                }
+                if (z.wsId > 0 && z.rect.w > 2.0 && z.rect.h > 2.0)
+                    zones.push_back(std::move(z));
+            }
+            if (!zones.empty())
+                m_wsZones[monName] = std::move(zones);
+        }
+    }
+
+    std::optional<WorkspaceDropZone> detectWorkspaceDropZone(const PHLMONITOR& mon, const Vector2D& cursor) const {
+        if (!mon)
+            return std::nullopt;
+        auto it = m_wsZones.find(mon->m_name);
+        if (it == m_wsZones.end())
+            return std::nullopt;
+
+        const double lx = cursor.x - mon->m_position.x;
+        const double ly = cursor.y - mon->m_position.y;
+        constexpr double kPadY = 4.0;
+
+        for (const auto& z : it->second) {
+            if (lx >= z.rect.x && lx <= (z.rect.x + z.rect.w)
+                && ly >= (z.rect.y - kPadY) && ly <= (z.rect.y + z.rect.h + kPadY)) {
+                return z;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool hasNeighborOnEdge(const PHLMONITOR& mon, bool leftEdge, double cursorY) const {
+        if (!mon || !State::monitorState())
+            return false;
+        const double     edgeX    = leftEdge ? mon->m_position.x : (mon->m_position.x + mon->m_size.x);
+        constexpr double kSeamTol = 4.0;
+        for (const auto& other : State::monitorState()->monitors()) {
+            if (!other || other == mon || !other->m_enabled || other->isMirror())
+                continue;
+            if (cursorY < other->m_position.y - kSeamTol || cursorY > other->m_position.y + other->m_size.y + kSeamTol)
+                continue;
+            const double otherEdge = leftEdge ? (other->m_position.x + other->m_size.x) : other->m_position.x;
+            if (std::abs(otherEdge - edgeX) <= kSeamTol)
+                return true;
+        }
+        return false;
+    }
+
+    void cancelSeamDwell() {
+        if (m_seamDwellTimer)
+            wl_event_source_timer_update(m_seamDwellTimer, 0);
+        m_seamDwellPending   = false;
+        m_seamDwellActivated = false;
+        m_seamDwellMon.reset();
+    }
+
+    void armSeamDwellTimer(int delayMs) {
+        if (!g_pCompositor || !g_pCompositor->m_wlEventLoop)
+            return;
+        if (!m_seamDwellTimer) {
+            m_seamDwellTimer = wl_event_loop_add_timer(
+                g_pCompositor->m_wlEventLoop,
+                [](void* data) -> int {
+                    if (auto* self = static_cast<CMullionManager*>(data))
+                        self->onSeamDwellFired();
+                    return 0;
+                },
+                this
+            );
+        }
+        if (m_seamDwellTimer)
+            wl_event_source_timer_update(m_seamDwellTimer, delayMs);
+    }
+
+    void onSeamDwellFired() {
+        if (!m_dragActive || !m_seamDwellPending)
+            return;
+        m_seamDwellPending   = false;
+        m_seamDwellActivated = true;
+        onDragMotion();
+    }
+
+    // Edge & corner zone hit-testing (instant on outer edges; ~180ms dwell gate
+    // on shared multi-monitor seams so dragging across screens never stalls).
+    std::optional<SelectedTarget> detectEdgeCornerTarget(const PHLMONITOR& mon, const Vector2D& cursor) {
         const mullion::Rect work = monitorWorkarea(mon);
         const mullion::Rect monR{mon->m_position.x, mon->m_position.y, mon->m_size.x, mon->m_size.y};
 
-        const bool nearLeft     = cursor.x <= monR.x + mullion::EDGE_THRESHOLD_PX;
-        const bool nearRight    = cursor.x >= monR.x + monR.w - mullion::EDGE_THRESHOLD_PX;
-        const bool inTopCorner  = cursor.y <= work.y + mullion::CORNER_THRESHOLD_PX;
-        const bool inBotCorner  = cursor.y >= work.y + work.h - mullion::CORNER_THRESHOLD_PX;
+        const bool leftShared  = hasNeighborOnEdge(mon, true, cursor.y);
+        const bool rightShared = hasNeighborOnEdge(mon, false, cursor.y);
+
+        constexpr double kSharedSeamPx = 8.0;
+        const double     leftThresh    = leftShared ? kSharedSeamPx : mullion::EDGE_THRESHOLD_PX;
+        const double     rightThresh   = rightShared ? kSharedSeamPx : mullion::EDGE_THRESHOLD_PX;
+
+        const bool nearLeft    = cursor.x <= monR.x + leftThresh;
+        const bool nearRight   = cursor.x >= monR.x + monR.w - rightThresh;
+        const bool inTopCorner = cursor.y <= work.y + mullion::CORNER_THRESHOLD_PX;
+        const bool inBotCorner = cursor.y >= work.y + work.h - mullion::CORNER_THRESHOLD_PX;
 
         const auto& layouts = mullion::snapLayouts();
 
-        if (nearLeft) {
-            if (inTopCorner) return SelectedTarget{layouts[4].slots[0], 4, 0};
-            if (inBotCorner) return SelectedTarget{layouts[4].slots[2], 4, 2};
-            return SelectedTarget{layouts[0].slots[0], 0, 0};
+        if (nearLeft || nearRight) {
+            const bool isLeft   = nearLeft;
+            const bool isShared = isLeft ? leftShared : rightShared;
+
+            SelectedTarget target;
+            if (isLeft) {
+                if (inTopCorner)      target = SelectedTarget{layouts[4].slots[0], 4, 0};
+                else if (inBotCorner) target = SelectedTarget{layouts[4].slots[2], 4, 2};
+                else                  target = SelectedTarget{layouts[0].slots[0], 0, 0};
+            } else {
+                if (inTopCorner)      target = SelectedTarget{layouts[4].slots[1], 4, 1};
+                else if (inBotCorner) target = SelectedTarget{layouts[4].slots[3], 4, 3};
+                else                  target = SelectedTarget{layouts[0].slots[1], 0, 1};
+            }
+
+            if (!isShared) {
+                cancelSeamDwell();
+                return target;
+            }
+
+            // Shared monitor seam: require a brief pause (~180ms) before snapping so
+            // normal cross-monitor drags pass smoothly with zero flash or hitch.
+            const bool sameSeam = (m_seamDwellMon.lock() == mon && m_seamDwellLeft == isLeft);
+            if (sameSeam && m_seamDwellActivated)
+                return target;
+
+            if (!sameSeam || !m_seamDwellPending) {
+                m_seamDwellMon       = mon;
+                m_seamDwellLeft      = isLeft;
+                m_seamDwellPending   = true;
+                m_seamDwellActivated = false;
+                armSeamDwellTimer(180);
+            }
+            return std::nullopt;
         }
 
-        if (nearRight) {
-            if (inTopCorner) return SelectedTarget{layouts[4].slots[1], 4, 1};
-            if (inBotCorner) return SelectedTarget{layouts[4].slots[3], 4, 3};
-            return SelectedTarget{layouts[0].slots[1], 0, 1};
-        }
+        cancelSeamDwell();
 
         if (cursor.y <= work.y + mullion::EDGE_THRESHOLD_PX) {
             if (cursor.x <= monR.x + mullion::CORNER_THRESHOLD_PX)
@@ -538,7 +726,9 @@ class CMullionManager {
             m_unsnappedThisDrag = false;
             m_barOpen           = false;
             m_activeSelection.reset();
+            m_activeWorkspaceDrop.reset();
             m_activeMonitor.reset();
+            refreshWorkspaceZones();
 
             sendRawLine("{\"type\":\"assist_clear\"}\n");
 
@@ -581,6 +771,35 @@ class CMullionManager {
         const mullion::Rect work = monitorWorkarea(mon);
         const mullion::Rect bar  = mullion::barRectForWorkarea(work);
 
+        OverlayState st;
+        st.monitor = mon->m_name;
+
+        // Top-bar workspace pill drop zone takes priority over edge/bar snapping.
+        m_activeWorkspaceDrop = detectWorkspaceDropZone(mon, cursor);
+        if (m_activeWorkspaceDrop) {
+            cancelSeamDwell();
+            m_barOpen = false;
+            m_activeSelection.reset();
+
+            const mullion::Rect fullR = computeSlotRect(mon, mullion::SlotFrac{0.0, 0.0, 1.0, 1.0});
+            st.previewVisible         = true;
+            st.previewX               = static_cast<int>(std::round(fullR.x - mon->m_position.x));
+            st.previewY               = static_cast<int>(std::round(fullR.y - mon->m_position.y));
+            st.previewW               = static_cast<int>(std::round(fullR.w));
+            st.previewH               = static_cast<int>(std::round(fullR.h));
+
+            st.wsDropVisible = true;
+            st.wsDropX       = static_cast<int>(std::round(m_activeWorkspaceDrop->rect.x));
+            st.wsDropY       = static_cast<int>(std::round(m_activeWorkspaceDrop->rect.y));
+            st.wsDropW       = static_cast<int>(std::round(m_activeWorkspaceDrop->rect.w));
+            st.wsDropH       = static_cast<int>(std::round(m_activeWorkspaceDrop->rect.h));
+            st.wsDropLabel   = m_activeWorkspaceDrop->label.empty()
+                                   ? std::to_string(m_activeWorkspaceDrop->wsId)
+                                   : m_activeWorkspaceDrop->label;
+            sendOverlay(st);
+            return;
+        }
+
         // Top-center trigger opens the 6-template Snap Layouts bar.
         const bool inTopCenterStrip =
             cursor.y <= (work.y + mullion::TOP_BAR_TRIGGER_PX)
@@ -598,10 +817,8 @@ class CMullionManager {
                 m_barOpen = false;
         }
 
-        OverlayState st;
-        st.monitor = mon->m_name;
-
         if (m_barOpen) {
+            cancelSeamDwell();
             st.barVisible = true;
             st.barX       = static_cast<int>(std::round(bar.x - mon->m_position.x));
             st.barY       = static_cast<int>(std::round(bar.y - mon->m_position.y));
@@ -657,6 +874,7 @@ class CMullionManager {
         auto     targetRef   = m_dragTarget;
         auto     monRef      = m_activeMonitor;
         auto     selOpt      = m_activeSelection;
+        auto     wsDropOpt   = m_activeWorkspaceDrop;
         auto     restoreSize = m_restoreSizeAfterDrag;
         CBox     startBox    = m_dragStartBox;
         bool     wasSnapped  = m_wasSnappedAtDragStart;
@@ -669,7 +887,7 @@ class CMullionManager {
         if (!g_pEventLoopManager)
             return;
 
-        m_pendingAction = g_pEventLoopManager->doLaterLock([this, winRef, targetRef, monRef, selOpt, restoreSize, startBox, wasSnapped, releasePos]() {
+        m_pendingAction = g_pEventLoopManager->doLaterLock([this, winRef, targetRef, monRef, selOpt, wsDropOpt, restoreSize, startBox, wasSnapped, releasePos]() {
             auto win = winRef.lock();
             if (!win || !win->mapped())
                 return;
@@ -685,6 +903,55 @@ class CMullionManager {
                 mon = win->m_monitor.lock();
             if (!mon)
                 return;
+
+            if (wsDropOpt) {
+                auto& saved = m_savedGeoms[win.get()];
+                if (!wasSnapped && !saved.snapped)
+                    saved.originalBox = startBox;
+
+                if (Fullscreen::controller()
+                    && (Fullscreen::controller()->isFullscreen(win, Fullscreen::FSMODE_MAXIMIZED)
+                        || Fullscreen::controller()->isFullscreen(win, Fullscreen::FSMODE_FULLSCREEN))) {
+                    Fullscreen::controller()->setFullscreenMode(win, Fullscreen::FSMODE_NONE, Fullscreen::FSMODE_NONE);
+                }
+
+                if (!win->isFloating())
+                    (void)Config::Actions::floatWindow(Config::Actions::TOGGLE_ACTION_ENABLE, win);
+
+                (void)Config::Actions::moveToWorkspace(std::to_string(wsDropOpt->wsId), /*silent=*/false, win);
+
+                auto placedTarget = win->layoutTarget();
+                if (!placedTarget)
+                    return;
+                if (!placedTarget->floating())
+                    g_layoutManager->changeFloatingMode(placedTarget);
+                if (!placedTarget->floating())
+                    return;
+
+                // Ensure the workspace & window sit on the monitor whose pill was dropped on,
+                // and make that workspace active on that monitor so the window pops up right there.
+                if (win->m_workspace && win->m_workspace->m_monitor.lock() != mon) {
+                    (void)Config::Actions::moveToMonitor(win->m_workspace, mon);
+                }
+                if (win->m_workspace && mon->m_activeWorkspace != win->m_workspace) {
+                    (void)Config::Actions::changeWorkspace(win->m_workspace);
+                }
+                if (win->m_monitor.lock() != mon) {
+                    win->m_monitor = mon;
+                    win->updateSurfaceScaleTransformDetails(true);
+                }
+
+                const mullion::Rect fullR = computeSlotRect(mon, mullion::SlotFrac{0.0, 0.0, 1.0, 1.0});
+                applySnapToTarget(win, placedTarget, fullR);
+                saved.snapped = true;
+
+                if (Desktop::focusState())
+                    Desktop::focusState()->fullWindowFocus(win, Desktop::FOCUS_REASON_CLICK);
+                if (Desktop::windowState())
+                    Desktop::windowState()->raise(win);
+                sendRawLine("{\"type\":\"assist_clear\"}\n");
+                return;
+            }
 
             if (selOpt) {
                 auto& saved = m_savedGeoms[win.get()];
@@ -716,6 +983,7 @@ class CMullionManager {
     }
 
     void clearActiveDrag() {
+        cancelSeamDwell();
         m_dragActive            = false;
         m_barOpen               = false;
         m_wasSnappedAtDragStart = false;
@@ -724,8 +992,227 @@ class CMullionManager {
         m_dragWindow.reset();
         m_activeMonitor.reset();
         m_activeSelection.reset();
+        m_activeWorkspaceDrop.reset();
         m_restoreSizeAfterDrag.reset();
         sendOverlay(OverlayState{});
+    }
+
+    // ------------------------------------------------------------------------
+    // Primary / Dominant Display Guard across 1..N external monitor hotplugs
+    // ------------------------------------------------------------------------
+    PHLMONITOR findPrimaryMonitor() const {
+        if (!State::monitorState())
+            return nullptr;
+
+        PHLMONITOR fallback;
+        for (const auto& m : State::monitorState()->monitors()) {
+            if (!m || !m->m_enabled || m->isMirror())
+                continue;
+            if (isInternalMonitorName(m->m_name))
+                return m;
+            if (!fallback || m->m_id < fallback->m_id)
+                fallback = m;
+        }
+        return fallback;
+    }
+
+    void fitFloatingWindowToMonitor(const PHLWINDOW& win, const PHLMONITOR& mon) const {
+        if (!win || !mon || !win->mapped())
+            return;
+        auto target = win->layoutTarget();
+        if (!target || !target->floating())
+            return;
+
+        const mullion::Rect work    = monitorWorkarea(mon);
+        const auto          extents = win->getFullWindowReservedArea();
+        const double        maxW    = std::max(100.0, work.w - extents.topLeft.x - extents.bottomRight.x);
+        const double        maxH    = std::max(80.0, work.h - extents.topLeft.y - extents.bottomRight.y);
+
+        CBox box = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+        const bool oversized = (box.w > maxW + 2.0) || (box.h > maxH + 2.0);
+        const bool outside   = (box.x < work.x + extents.topLeft.x - 2.0)
+                            || (box.y < work.y + extents.topLeft.y - 2.0)
+                            || (box.x + box.w > work.x + work.w - extents.bottomRight.x + 2.0)
+                            || (box.y + box.h > work.y + work.h - extents.bottomRight.y + 2.0);
+        if (!oversized && !outside)
+            return;
+
+        const double newW = std::clamp(std::round(box.w), 100.0, std::round(maxW));
+        const double newH = std::clamp(std::round(box.h), 80.0, std::round(maxH));
+        const double minX = std::round(work.x + extents.topLeft.x);
+        const double minY = std::round(work.y + extents.topLeft.y);
+        const double maxX = std::max(minX, std::round(work.x + work.w - extents.bottomRight.x - newW));
+        const double maxY = std::max(minY, std::round(work.y + work.h - extents.bottomRight.y - newH));
+        const double newX = std::clamp(std::round(box.x), minX, maxX);
+        const double newY = std::clamp(std::round(box.y), minY, maxY);
+
+        g_layoutManager->setTargetGeom(CBox{newX, newY, newW, newH}, target);
+    }
+
+    void cancelTimers() {
+        if (m_hotplugTimer) {
+            wl_event_source_remove(m_hotplugTimer);
+            m_hotplugTimer = nullptr;
+        }
+        if (m_unplugTimer) {
+            wl_event_source_remove(m_unplugTimer);
+            m_unplugTimer = nullptr;
+        }
+        if (m_seamDwellTimer) {
+            wl_event_source_remove(m_seamDwellTimer);
+            m_seamDwellTimer = nullptr;
+        }
+    }
+
+    void armHotplugTimer(int delayMs) {
+        if (!g_pCompositor || !g_pCompositor->m_wlEventLoop)
+            return;
+        if (!m_hotplugTimer) {
+            m_hotplugTimer = wl_event_loop_add_timer(
+                g_pCompositor->m_wlEventLoop,
+                [](void* data) -> int {
+                    if (auto* self = static_cast<CMullionManager*>(data))
+                        self->onHotplugSettled();
+                    return 0;
+                },
+                this
+            );
+        }
+        if (m_hotplugTimer)
+            wl_event_source_timer_update(m_hotplugTimer, delayMs);
+    }
+
+    void armUnplugTimer(int delayMs) {
+        if (!g_pCompositor || !g_pCompositor->m_wlEventLoop)
+            return;
+        if (!m_unplugTimer) {
+            m_unplugTimer = wl_event_loop_add_timer(
+                g_pCompositor->m_wlEventLoop,
+                [](void* data) -> int {
+                    if (auto* self = static_cast<CMullionManager*>(data))
+                        self->onUnplugSettled();
+                    return 0;
+                },
+                this
+            );
+        }
+        if (m_unplugTimer)
+            wl_event_source_timer_update(m_unplugTimer, delayMs);
+    }
+
+    void snapshotPrimaryBeforeHotplug(const PHLMONITOR& primaryMon) {
+        if (m_hotplugBurstActive || !primaryMon)
+            return;
+        m_hotplugBurstActive = true;
+        m_preHotplugWindows.clear();
+        m_preHotplugFocusedWin.reset();
+        m_primaryWasFocused = false;
+
+        if (Desktop::focusState()) {
+            if (auto fMon = Desktop::focusState()->monitor(); fMon == primaryMon)
+                m_primaryWasFocused = true;
+            if (auto fWin = Desktop::focusState()->window(); fWin && fWin->m_monitor.lock() == primaryMon)
+                m_preHotplugFocusedWin = fWin;
+        }
+
+        if (Desktop::windowState()) {
+            for (const auto& w : Desktop::windowState()->windows()) {
+                if (!w || !w->mapped())
+                    continue;
+                if (w->m_monitor.lock() == primaryMon)
+                    m_preHotplugWindows.push_back(w);
+            }
+        }
+    }
+
+    void onMonitorPreAdded(const PHLMONITOR& mon) {
+        if (!mon || isInternalMonitorName(mon->m_name))
+            return;
+        auto primaryMon = findPrimaryMonitor();
+        if (!primaryMon || primaryMon == mon)
+            return;
+
+        snapshotPrimaryBeforeHotplug(primaryMon);
+        m_newlyAddedMonitors.insert(mon->m_name);
+        armHotplugTimer(350);
+    }
+
+    void onMonitorAdded(const PHLMONITOR& mon) {
+        if (!mon || isInternalMonitorName(mon->m_name))
+            return;
+        auto primaryMon = findPrimaryMonitor();
+        if (!primaryMon || primaryMon == mon)
+            return;
+
+        snapshotPrimaryBeforeHotplug(primaryMon);
+        m_newlyAddedMonitors.insert(mon->m_name);
+        armHotplugTimer(350);
+    }
+
+    void onHotplugSettled() {
+        auto primaryMon = findPrimaryMonitor();
+        if (primaryMon && primaryMon->m_enabled && !primaryMon->isMirror() && primaryMon->m_activeWorkspace) {
+            // Pull back any window that was on the primary display before the hub/monitors
+            // connected and got yanked onto a newly added display by hotplug reconciliation.
+            for (const auto& wRef : m_preHotplugWindows) {
+                auto win = wRef.lock();
+                if (!win || !win->mapped())
+                    continue;
+                auto curMon = win->m_monitor.lock();
+                if (!curMon || curMon == primaryMon)
+                    continue;
+                if (m_newlyAddedMonitors.find(curMon->m_name) == m_newlyAddedMonitors.end())
+                    continue;
+
+                (void)Config::Actions::moveToWorkspace(primaryMon->m_activeWorkspace, /*silent=*/true, win);
+                if (win->m_monitor.lock() != primaryMon) {
+                    win->m_monitor = primaryMon;
+                    win->updateSurfaceScaleTransformDetails(true);
+                }
+                fitFloatingWindowToMonitor(win, primaryMon);
+            }
+
+            // Keep focus on the dominant primary display if a newly added monitor stole focus
+            // or if the primary display was dominant prior to hotplug.
+            auto curFocusMon = Desktop::focusState() ? Desktop::focusState()->monitor() : nullptr;
+            const bool stolenByNew = !curFocusMon || (m_newlyAddedMonitors.find(curFocusMon->m_name) != m_newlyAddedMonitors.end());
+            if (stolenByNew || m_primaryWasFocused) {
+                (void)Config::Actions::focusMonitor(primaryMon);
+                if (auto fWin = m_preHotplugFocusedWin.lock(); fWin && fWin->mapped() && fWin->m_monitor.lock() == primaryMon) {
+                    if (Desktop::focusState())
+                        Desktop::focusState()->fullWindowFocus(fWin, Desktop::FOCUS_REASON_OTHER);
+                }
+            }
+        }
+
+        m_hotplugBurstActive = false;
+        m_primaryWasFocused  = false;
+        m_preHotplugWindows.clear();
+        m_preHotplugFocusedWin.reset();
+        m_newlyAddedMonitors.clear();
+    }
+
+    void onMonitorRemoved(const PHLMONITOR& /*mon*/) {
+        armUnplugTimer(150);
+    }
+
+    void onUnplugSettled() {
+        auto primaryMon = findPrimaryMonitor();
+        if (!primaryMon || !primaryMon->m_enabled)
+            return;
+
+        if (Desktop::windowState()) {
+            for (const auto& w : Desktop::windowState()->windows()) {
+                if (!w || !w->mapped())
+                    continue;
+                if (w->m_monitor.lock() == primaryMon)
+                    fitFloatingWindowToMonitor(w, primaryMon);
+            }
+        }
+
+        auto curFocusMon = Desktop::focusState() ? Desktop::focusState()->monitor() : nullptr;
+        if (!curFocusMon || !curFocusMon->m_enabled)
+            (void)Config::Actions::focusMonitor(primaryMon);
     }
 
     void pruneExpiredWindows() {
@@ -849,13 +1336,17 @@ class CMullionManager {
         const std::string payload = std::format(
             "{{\"type\":\"state\",\"monitor\":\"{}\","
             "\"preview\":{{\"visible\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{}}},"
-            "\"bar\":{{\"visible\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"hoveredLayout\":{},\"hoveredSlot\":{}}}}}\n",
+            "\"bar\":{{\"visible\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"hoveredLayout\":{},\"hoveredSlot\":{}}},"
+            "\"wsDrop\":{{\"visible\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"label\":\"{}\"}}}}\n",
             mullion::jsonEscape(state.monitor),
             state.previewVisible ? "true" : "false",
             state.previewX, state.previewY, state.previewW, state.previewH,
             state.barVisible ? "true" : "false",
             state.barX, state.barY, state.barW, state.barH,
-            state.hoveredLayout, state.hoveredSlot
+            state.hoveredLayout, state.hoveredSlot,
+            state.wsDropVisible ? "true" : "false",
+            state.wsDropX, state.wsDropY, state.wsDropW, state.wsDropH,
+            mullion::jsonEscape(state.wsDropLabel)
         );
         sendRawLine(payload);
     }
@@ -866,8 +1357,24 @@ class CMullionManager {
     CHyprSignalListener m_dragMotionListener;
     CHyprSignalListener m_dragEndListener;
     CHyprSignalListener m_windowDestroyListener;
+    CHyprSignalListener m_monitorPreAddedListener;
+    CHyprSignalListener m_monitorAddedListener;
+    CHyprSignalListener m_monitorRemovedListener;
 
     UP<SEventLoopDoLaterLock> m_pendingAction;
+
+    wl_event_source*                m_hotplugTimer        = nullptr;
+    wl_event_source*                m_unplugTimer         = nullptr;
+    wl_event_source*                m_seamDwellTimer      = nullptr;
+    bool                            m_seamDwellPending    = false;
+    bool                            m_seamDwellActivated  = false;
+    bool                            m_seamDwellLeft       = false;
+    PHLMONITORREF                   m_seamDwellMon;
+    bool                            m_hotplugBurstActive  = false;
+    bool                            m_primaryWasFocused   = false;
+    std::vector<PHLWINDOWREF>       m_preHotplugWindows;
+    PHLWINDOWREF                    m_preHotplugFocusedWin;
+    std::unordered_set<std::string> m_newlyAddedMonitors;
 
     bool                          m_dragActive            = false;
     bool                          m_barOpen               = false;
@@ -876,10 +1383,13 @@ class CMullionManager {
     PHLMONITORREF                 m_activeMonitor;
     Vector2D                      m_dragStartCursor;
     CBox                          m_dragStartBox;
-    std::optional<SelectedTarget> m_activeSelection;
-    bool                          m_wasSnappedAtDragStart = false;
-    bool                          m_unsnappedThisDrag     = false;
-    std::optional<Vector2D>       m_restoreSizeAfterDrag;
+    std::optional<SelectedTarget>    m_activeSelection;
+    std::optional<WorkspaceDropZone> m_activeWorkspaceDrop;
+    bool                             m_wasSnappedAtDragStart = false;
+    bool                             m_unsnappedThisDrag     = false;
+    std::optional<Vector2D>          m_restoreSizeAfterDrag;
+
+    std::unordered_map<std::string, std::vector<WorkspaceDropZone>> m_wsZones;
 
     int              m_sockFd          = -1;
     wl_event_source* m_sockEventSource = nullptr;
@@ -925,7 +1435,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         .name        = "mullion",
         .description = "Windows 11-style window snapping, Snap Layouts bar, and live-thumbnail Snap Assist",
         .author      = "John Lane",
-        .version     = "1.0.0",
+        .version     = "1.1.0",
     };
 }
 
