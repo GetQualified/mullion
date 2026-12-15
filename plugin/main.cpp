@@ -349,6 +349,23 @@ class CMullionManager {
         return false;
     }
 
+    bool hasNeighborAbove(const PHLMONITOR& mon, double refX) const {
+        if (!mon || !State::monitorState())
+            return false;
+        const double     topY     = mon->m_position.y;
+        constexpr double kSeamTol = 4.0;
+        for (const auto& other : State::monitorState()->monitors()) {
+            if (!other || other == mon || !other->m_enabled || other->isMirror())
+                continue;
+            if (refX < other->m_position.x - kSeamTol || refX > other->m_position.x + other->m_size.x + kSeamTol)
+                continue;
+            const double otherBottom = other->m_position.y + other->m_size.y;
+            if (std::abs(otherBottom - topY) <= kSeamTol)
+                return true;
+        }
+        return false;
+    }
+
     void cancelSeamDwell() {
         if (m_seamDwellTimer)
             wl_event_source_timer_update(m_seamDwellTimer, 0);
@@ -972,12 +989,48 @@ class CMullionManager {
             }
 
             if (restoreSize && target->floating()) {
-                const mullion::Rect work = monitorWorkarea(mon);
-                double              newX = std::round(releasePos.x - restoreSize->x * 0.5);
-                double              newY = std::round(releasePos.y - 18.0);
-                newX                     = std::clamp(newX, work.x, std::max(work.x, work.x + work.w - restoreSize->x));
-                newY                     = std::clamp(newY, work.y, std::max(work.y, work.y + work.h - restoreSize->y));
-                g_layoutManager->setTargetGeom(CBox{newX, newY, restoreSize->x, restoreSize->y}, target);
+                const mullion::Rect work    = monitorWorkarea(mon);
+                const auto          extents = win->getFullWindowReservedArea();
+                const double        maxW    = std::max(100.0, work.w - extents.topLeft.x - extents.bottomRight.x);
+                const double        maxH    = std::max(80.0, work.h - extents.topLeft.y - extents.bottomRight.y);
+                const double        newW    = std::clamp(std::round(restoreSize->x), 100.0, std::round(maxW));
+                const double        newH    = std::clamp(std::round(restoreSize->y), 80.0, std::round(maxH));
+                const double        minX    = std::round(work.x + extents.topLeft.x);
+                const double        minY    = std::round(work.y + extents.topLeft.y);
+                const double        maxX    = std::max(minX, std::round(work.x + work.w - extents.bottomRight.x - newW));
+                const double        maxY    = std::max(minY, std::round(work.y + work.h - extents.bottomRight.y - newH));
+                const double        rawX    = std::round(releasePos.x - newW * 0.5);
+                const double        rawY    = extents.topLeft.y > 4.0
+                                                  ? std::round(releasePos.y + extents.topLeft.y * 0.5)
+                                                  : std::round(releasePos.y - 18.0);
+                const double        newX    = std::clamp(rawX, minX, maxX);
+                const double        newY    = std::clamp(rawY, minY, maxY);
+                g_layoutManager->setTargetGeom(CBox{newX, newY, newW, newH}, target);
+                return;
+            }
+
+            // Keep floating window titlebars (e.g. hyprbars) below any top bar or
+            // top screen edge so they can never get trapped behind the panel.
+            if (target->floating()
+                && !(Fullscreen::controller()
+                     && (Fullscreen::controller()->isFullscreen(win, Fullscreen::FSMODE_MAXIMIZED)
+                         || Fullscreen::controller()->isFullscreen(win, Fullscreen::FSMODE_FULLSCREEN)))) {
+                auto dropMon = win->m_monitor.lock();
+                if (!dropMon)
+                    dropMon = mon;
+                if (dropMon) {
+                    const mullion::Rect work      = monitorWorkarea(dropMon);
+                    const auto          extents   = win->getFullWindowReservedArea();
+                    const CBox          box       = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+                    const bool          hasTopBar = work.y > dropMon->m_position.y + 0.5;
+                    const double        centerX   = box.x + box.w * 0.5;
+                    if (hasTopBar || !hasNeighborAbove(dropMon, centerX)) {
+                        const double minY = std::round(work.y + extents.topLeft.y);
+                        if (box.y < minY) {
+                            g_layoutManager->setTargetGeom(CBox{box.x, minY, box.w, box.h}, target);
+                        }
+                    }
+                }
             }
         });
     }
@@ -1435,7 +1488,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         .name        = "mullion",
         .description = "Windows 11-style window snapping, Snap Layouts bar, and live-thumbnail Snap Assist",
         .author      = "John Lane",
-        .version     = "1.1.0",
+        .version     = "1.1.1",
     };
 }
 
